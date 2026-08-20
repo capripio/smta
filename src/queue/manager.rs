@@ -1,6 +1,8 @@
 use anyhow::Result;
 use chrono::{Duration, Utc};
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration as StdDuration, Instant};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
@@ -9,10 +11,18 @@ use crate::queue::store::{MessageStatus, QueueStore, QueuedMessage};
 use crate::smtp::client::SmtpClient;
 use crate::vmta::rotation::VmtaRotator;
 
+const DOMAIN_RATE_WINDOW: StdDuration = StdDuration::from_secs(3600);
+/// How long to wait before retrying a message that couldn't even be attempted
+/// because its VMTA or domain was at its configured rate/connection cap.
+const THROTTLE_BACKOFF_SECS: i64 = 30;
+
+type DomainRateLog = Mutex<HashMap<String, VecDeque<Instant>>>;
+
 pub struct QueueManager {
     store: Arc<QueueStore>,
     config: Arc<PmtaConfig>,
     rotator: Arc<VmtaRotator>,
+    domain_rate_log: Arc<DomainRateLog>,
 }
 
 impl QueueManager {
@@ -21,7 +31,7 @@ impl QueueManager {
         config: Arc<PmtaConfig>,
         rotator: Arc<VmtaRotator>,
     ) -> Self {
-        Self { store, config, rotator }
+        Self { store, config, rotator, domain_rate_log: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     pub async fn run(&self, mut shutdown: mpsc::Receiver<()>) {
@@ -57,8 +67,9 @@ impl QueueManager {
             let store = Arc::clone(&self.store);
             let config = Arc::clone(&self.config);
             let rotator = Arc::clone(&self.rotator);
+            let domain_rate_log = Arc::clone(&self.domain_rate_log);
             let handle = tokio::spawn(async move {
-                Self::deliver_message(msg, store, config, rotator).await
+                Self::deliver_message(msg, store, config, rotator, domain_rate_log).await
             });
             handles.push(handle);
         }
@@ -76,6 +87,7 @@ impl QueueManager {
         store: Arc<QueueStore>,
         config: Arc<PmtaConfig>,
         rotator: Arc<VmtaRotator>,
+        domain_rate_log: Arc<DomainRateLog>,
     ) {
         // Check suppression
         match store.is_suppressed(&msg.to) {
@@ -91,10 +103,26 @@ impl QueueManager {
             _ => {}
         }
 
-        // Pick VMTA IP for this domain
-        let source_ip = rotator.pick(&msg.domain).map(|v| v.ip.clone());
+        // Domain-level rate cap
+        if !Self::check_domain_rate(&config, &domain_rate_log, &msg.domain) {
+            warn!("Domain {} at its configured rate cap, deferring {}", msg.domain, msg.id);
+            let _ = store.requeue(&msg.id, Utc::now() + Duration::seconds(THROTTLE_BACKOFF_SECS));
+            return;
+        }
 
-        let client = SmtpClient::new(source_ip);
+        // Pick a VMTA for this domain (skips VMTAs currently over their rate cap)
+        let picked = rotator.pick(&msg.domain).map(|v| (v.name.clone(), v.ip.clone()));
+        let Some((vmta_name, vmta_ip)) = picked else {
+            warn!("No VMTA available (rate limited or none configured) for {}, deferring {}", msg.domain, msg.id);
+            let _ = store.requeue(&msg.id, Utc::now() + Duration::seconds(THROTTLE_BACKOFF_SECS));
+            return;
+        };
+
+        // Respect the VMTA's max_connections concurrency cap, if any
+        let _permit = rotator.acquire_connection_slot(&vmta_name).await;
+        rotator.record_send(&vmta_name);
+
+        let client = SmtpClient::new(Some(vmta_ip));
         match client.send(&msg).await {
             Ok(_) => {
                 info!("Delivered {} to {}", msg.id, msg.to);
@@ -108,6 +136,27 @@ impl QueueManager {
                 let smtp_code = Self::extract_smtp_code(&err_str);
                 Self::handle_delivery_failure(msg, store, config, smtp_code, &err_str).await;
             }
+        }
+    }
+
+    /// Drops domain send timestamps older than the rate window and reports whether
+    /// `domain` still has budget left under its configured `max_msg_rate`, recording
+    /// this attempt if so. Domains with no configured rate are always allowed.
+    fn check_domain_rate(config: &PmtaConfig, domain_rate_log: &DomainRateLog, domain: &str) -> bool {
+        let Some(max_rate) = config.domains.get(domain).and_then(|d| d.max_msg_rate) else {
+            return true;
+        };
+        let mut map = domain_rate_log.lock().unwrap();
+        let log = map.entry(domain.to_string()).or_default();
+        let cutoff = Instant::now() - DOMAIN_RATE_WINDOW;
+        while log.front().is_some_and(|t| *t < cutoff) {
+            log.pop_front();
+        }
+        if (log.len() as u32) < max_rate {
+            log.push_back(Instant::now());
+            true
+        } else {
+            false
         }
     }
 
@@ -138,7 +187,7 @@ impl QueueManager {
                 .unwrap_or_else(|| config.default_retry_intervals());
 
             let delay_mins = intervals
-                .get(new_retry_count as usize)
+                .get(msg.retry_count as usize)
                 .copied()
                 .unwrap_or(480);
 

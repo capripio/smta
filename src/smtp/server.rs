@@ -75,6 +75,7 @@ async fn handle_session(
     let mut from: Option<String> = None;
     let mut recipients: Vec<String> = Vec::new();
     let mut data_mode = false;
+    let mut data_rejected = false;
     let mut raw_message = String::new();
 
     // Greeting
@@ -91,8 +92,11 @@ async fn handle_session(
 
         if data_mode {
             if line.trim_end() == "." {
-                // End of DATA — enqueue
-                if let (Some(f), true) = (&from, !recipients.is_empty()) {
+                // End of DATA
+                if data_rejected {
+                    // Already told the client "552" when the size cap was hit; just
+                    // reset state now that the terminator has finally arrived.
+                } else if let (Some(f), true) = (&from, !recipients.is_empty()) {
                     for to in &recipients {
                         let domain = to.split('@').nth(1).unwrap_or("unknown").to_string();
                         let vmta_name = rotator
@@ -111,13 +115,14 @@ async fn handle_session(
                         }
                     }
                     info!("Enqueued {} messages from {}", recipients.len(), f);
+                    writer.write_all(b"250 OK: Message queued\r\n").await?;
                 }
                 data_mode = false;
+                data_rejected = false;
                 from = None;
                 recipients.clear();
                 raw_message.clear();
-                writer.write_all(b"250 OK: Message queued\r\n").await?;
-            } else {
+            } else if !data_rejected {
                 // Unstuff leading dots
                 let body_line = if line.starts_with("..") {
                     &line[1..]
@@ -127,9 +132,13 @@ async fn handle_session(
                 raw_message.push_str(body_line);
                 if raw_message.len() > config.smtp.max_message_size {
                     writer.write_all(b"552 Message too large\r\n").await?;
-                    data_mode = false;
+                    data_rejected = true;
+                    raw_message.clear();
                 }
             }
+            // else: message already rejected for size — silently drain remaining
+            // DATA lines until the client sends the terminating "." so the session
+            // stays in sync instead of misparsing body text as SMTP commands.
             continue;
         }
 

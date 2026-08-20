@@ -107,6 +107,17 @@ SuperMTA starts three services immediately:
 - REST API on `http://127.0.0.1:8080`
 - Queue manager polling every 5 seconds
 
+### Windows (dev/test)
+
+SuperMTA targets Linux for production, but the binary is plain Rust/Tokio and
+builds and runs fine on Windows for local development and testing. Binding
+port `25`/`587` needs an elevated (Administrator) terminal on Windows, same
+as needing root on Linux — see [Testing](#testing) for toolchain setup and a
+`config/smta.dev.conf`-based workflow that avoids that requirement entirely.
+When no `--config`/`--db` are given, defaults resolve to
+`%ProgramData%\smta-rs\` on Windows instead of the Linux `/etc`,
+`/var/spool` paths.
+
 ### Send Your First Email
 
 **Via SMTP:**
@@ -370,7 +381,7 @@ supermta/
 │       ├── server.rs        # Axum HTTP server
 │       └── routes.rs        # REST handlers + Prometheus metrics
 ├── tests/
-│   └── integration_test.rs  # 12 integration tests
+│   └── integration_test.rs  # 14 integration tests
 └── config/
     └── smta.conf            # Example configuration
 ```
@@ -378,6 +389,32 @@ supermta/
 ---
 
 ## Testing
+
+SuperMTA is verified two ways: an automated test suite (`cargo test`, no
+network needed — everything runs against an in-memory SQLite store) and
+manual smoke testing against a real running instance. Both work the same way
+on Linux and Windows; the difference is toolchain setup.
+
+### Prerequisites
+
+**Linux**
+- Rust 1.80+ via [rustup](https://rustup.rs)
+- `libsqlite3-dev` (`sudo apt install libsqlite3-dev` on Debian/Ubuntu)
+
+**Windows**
+- Rust 1.80+ via [rustup](https://rustup.rs)
+- A working linker for your Rust toolchain — either:
+  - **MSVC** (the default toolchain, `x86_64-pc-windows-msvc`): install
+    [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
+    with the "Desktop development with C++" workload.
+  - **GNU** (`x86_64-pc-windows-gnu`): install a real mingw-w64 GCC — MSYS2's
+    `mingw-w64-x86_64-toolchain`, or `choco install mingw` from an
+    **elevated/Administrator** PowerShell. TDM-GCC does **not** work here —
+    it's missing `libgcc_eh`, which rustc's `windows-gnu` target requires.
+- Sanity-check with `rustc --version`; for the GNU route also run
+  `rustup target add x86_64-pc-windows-gnu`.
+
+### Running the Automated Test Suite
 
 ```bash
 # Run all tests
@@ -388,13 +425,62 @@ cargo test -- --nocapture
 
 # Run a specific test
 cargo test test_vmta_round_robin
+
+# Lint + format, same as CI
+cargo clippy -- -D warnings
+cargo fmt --check
 ```
+
+On Windows, if the GNU toolchain isn't your `rustup` default, target it
+explicitly:
+
+```powershell
+cargo test --target x86_64-pc-windows-gnu
+```
+
+All 14 tests run against `QueueStore::in_memory()` — no real SMTP
+connections, no filesystem access, and no admin/root privileges required, on
+either OS.
+
+### Manual Smoke Test
+
+To exercise the running binary — SMTP intake, the queue manager, and the
+REST API — without needing root/Administrator (binding port 25/587 does),
+use the bundled dev config. It listens on unprivileged ports with a single
+loopback-only VMTA, and works identically on Linux and Windows:
+
+```bash
+cargo build
+cargo run -- --config config/smta.dev.conf --db ./smta-dev.db
+```
+
+Then, from another terminal:
+
+```bash
+# Send a test message via the REST API
+curl -X POST http://127.0.0.1:8080/send \
+  -H "content-type: application/json" \
+  -d '{"from":"a@example.com","to":["b@example.com"],"raw_message":"Subject: hi\r\n\r\nhello"}'
+
+# Confirm it was queued / delivered
+curl http://127.0.0.1:8080/queue
+curl http://127.0.0.1:8080/vmtas
+curl http://127.0.0.1:8080/bounces
+
+# Or talk SMTP directly (port 2525, not 25)
+# swaks --to b@example.com --from a@example.com --server 127.0.0.1:2525
+```
+
+Real MX lookup isn't implemented yet (see [Roadmap](#roadmap)) — outbound
+delivery connects to `<domain>:25` directly, so this is fine for testing
+against a mail server you control, not for testing real internet delivery.
 
 ### Test Coverage
 
 | Test | What it verifies |
 |------|-----------------|
 | `test_enqueue_and_fetch` | Messages are persisted and retrieved correctly |
+| `test_fetch_due_claims_message_as_sending` | Fetching due messages claims them so a slow delivery isn't re-sent |
 | `test_status_update` | Delivered messages are removed from the active queue |
 | `test_suppression` | Suppressed addresses are blocked from future sends |
 | `test_queue_depth` | Per-VMTA queue depth is counted accurately |
@@ -404,6 +490,7 @@ cargo test test_vmta_round_robin
 | `test_vmta_round_robin` | Round-robin always returns a valid VMTA |
 | `test_vmta_domain_pin` | Domain-pinned VMTA is always selected |
 | `test_fbl_suppresses_recipient` | FBL complaint triggers recipient suppression |
+| `test_fbl_fallback_ignores_outer_to_header` | FBL fallback recipient lookup skips the report's own outer `To:` header |
 | `test_default_config_validates` | Default config passes validation |
 | `test_retry_intervals` | Retry intervals are configured correctly |
 
@@ -421,6 +508,12 @@ Options:
   -h, --help               Print help
   -V, --version            Print version
 ```
+
+On Windows, `--config`/`--db` default to `%ProgramData%\smta-rs\smta.conf` and
+`%ProgramData%\smta-rs\queue.db` instead. Either way, if the config file isn't
+found SuperMTA logs a warning and falls back to built-in defaults — see
+[Windows (dev/test)](#windows-devtest) for a config that runs without
+Administrator/root.
 
 **Examples:**
 

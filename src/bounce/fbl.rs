@@ -64,9 +64,17 @@ fn parse_arf(raw: &str) -> Result<FblResult> {
     let mut original_rcpt: Option<String> = None;
     let mut original_message_id: Option<String> = None;
     let mut user_agent: Option<String> = None;
+    // The top-level report headers (ending at the first blank line) include their own
+    // "To:" — the feedback-loop report's own address, not the complaining recipient.
+    // Only trust a bare "To:" fallback once we're past that header block, so it can
+    // only match a "To:" belonging to an embedded/forwarded part of the report.
+    let mut past_top_level_headers = false;
 
     for line in raw.lines() {
         let line = line.trim();
+        if !past_top_level_headers && line.is_empty() {
+            past_top_level_headers = true;
+        }
         if let Some(val) = header_value(line, "Feedback-Type:") {
             feedback_type = val.to_string();
         } else if let Some(val) = header_value(line, "Original-Rcpt-To:") {
@@ -77,7 +85,7 @@ fn parse_arf(raw: &str) -> Result<FblResult> {
             user_agent = Some(val.to_string());
         }
         // Also scan the forwarded original message for To: header if no Original-Rcpt-To
-        if original_rcpt.is_none() {
+        if past_top_level_headers && original_rcpt.is_none() {
             if let Some(val) = header_value(line, "To:") {
                 original_rcpt = Some(clean_email(val));
             }

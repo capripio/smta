@@ -188,20 +188,49 @@ impl QueueStore {
         Ok(())
     }
 
+    /// Fetches due messages and atomically claims them (status -> Sending) so that a
+    /// slow or hung delivery attempt can't be picked up again by the next poll tick.
     pub fn fetch_due(&self, limit: usize) -> Result<Vec<QueuedMessage>> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
-        let mut stmt = conn.prepare(
-            r#"SELECT id, from_addr, to_addr, domain, vmta, raw_message, status,
-                      retry_count, next_retry_at, created_at, updated_at, last_error
-               FROM messages
-               WHERE status IN ('queued','soft_bounce')
-                 AND next_retry_at <= ?1
-               ORDER BY next_retry_at ASC
-               LIMIT ?2"#,
+
+        let mut messages = {
+            let mut stmt = conn.prepare(
+                r#"SELECT id, from_addr, to_addr, domain, vmta, raw_message, status,
+                          retry_count, next_retry_at, created_at, updated_at, last_error
+                   FROM messages
+                   WHERE status IN ('queued','soft_bounce')
+                     AND next_retry_at <= ?1
+                   ORDER BY next_retry_at ASC
+                   LIMIT ?2"#,
+            )?;
+            let rows = stmt.query_map(params![now, limit as i64], Self::row_to_message)?;
+            rows.map(|r| r.context("Row mapping error"))
+                .collect::<Result<Vec<_>>>()?
+        };
+
+        let claimed_at = Utc::now().to_rfc3339();
+        for msg in messages.iter_mut() {
+            conn.execute(
+                "UPDATE messages SET status = 'sending', updated_at = ?1 WHERE id = ?2",
+                params![claimed_at, msg.id],
+            )?;
+            msg.status = MessageStatus::Sending;
+        }
+
+        Ok(messages)
+    }
+
+    /// Reverts a claimed (Sending) message back to Queued without touching retry_count
+    /// or last_error — used when delivery couldn't even be attempted (e.g. rate limited).
+    pub fn requeue(&self, id: &str, next_retry_at: DateTime<Utc>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"UPDATE messages SET status='queued', next_retry_at=?1, updated_at=?2
+               WHERE id=?3"#,
+            params![next_retry_at.to_rfc3339(), Utc::now().to_rfc3339(), id],
         )?;
-        let rows = stmt.query_map(params![now, limit as i64], Self::row_to_message)?;
-        rows.map(|r| r.context("Row mapping error")).collect()
+        Ok(())
     }
 
     pub fn update_status(

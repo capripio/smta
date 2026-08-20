@@ -25,16 +25,39 @@ use crate::vmta::VmtaRotator;
 #[command(name = "smta-rs", about = "High-performance bulk email MTA", version)]
 struct Cli {
     /// Path to config file
-    #[arg(short, long, default_value = "/etc/smta-rs/smta.conf")]
+    #[arg(short, long, default_value_t = default_config_path())]
     config: String,
 
     /// Path to SQLite queue database
-    #[arg(short, long, default_value = "/var/spool/smta-rs/queue.db")]
+    #[arg(short, long, default_value_t = default_db_path())]
     db: String,
 
     /// Log format: text or json
     #[arg(long, default_value = "text")]
     log_format: String,
+}
+
+#[cfg(windows)]
+fn windows_program_data() -> String {
+    std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string())
+}
+
+#[cfg(windows)]
+fn default_config_path() -> String {
+    format!(r"{}\smta-rs\smta.conf", windows_program_data())
+}
+#[cfg(not(windows))]
+fn default_config_path() -> String {
+    "/etc/smta-rs/smta.conf".to_string()
+}
+
+#[cfg(windows)]
+fn default_db_path() -> String {
+    format!(r"{}\smta-rs\queue.db", windows_program_data())
+}
+#[cfg(not(windows))]
+fn default_db_path() -> String {
+    "/var/spool/smta-rs/queue.db".to_string()
 }
 
 #[tokio::main]
@@ -66,7 +89,12 @@ async fn main() -> Result<()> {
     let config = Arc::new(config);
 
     // Open queue store
-    std::fs::create_dir_all(std::path::Path::new(&cli.db).parent().unwrap_or(std::path::Path::new("/tmp")))?;
+    let db_dir = std::path::Path::new(&cli.db)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&db_dir)?;
     let store = Arc::new(QueueStore::new(&cli.db)?);
     info!("Queue store opened at {}", cli.db);
 

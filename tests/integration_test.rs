@@ -65,6 +65,23 @@ mod tests {
     }
 
     #[test]
+    fn test_fetch_due_claims_message_as_sending() {
+        let store = make_store();
+        let msg = QueuedMessage::new(
+            "a@b.com".into(), "c@d.com".into(), "primary".into(), "body".into(),
+        );
+        store.enqueue(&msg).unwrap();
+
+        let due = store.fetch_due(10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].status, MessageStatus::Sending);
+
+        // A slow/hung delivery must not be re-fetched by the next poll tick.
+        let due_again = store.fetch_due(10).unwrap();
+        assert!(due_again.is_empty());
+    }
+
+    #[test]
     fn test_queue_depth() {
         let store = make_store();
         for i in 0..3 {
@@ -168,6 +185,31 @@ User-Agent: ISP FBL/1.0
         let result = fbl.process(arf).unwrap();
         assert_eq!(result.original_rcpt, Some("victim@isp.com".to_string()));
         assert!(store.is_suppressed("victim@isp.com").unwrap());
+    }
+
+    #[test]
+    fn test_fbl_fallback_ignores_outer_to_header() {
+        let store = make_store();
+        let fbl = FblProcessor::new(Arc::clone(&store));
+        // No Original-Rcpt-To: the top-level "To:" here is the report's own address,
+        // not the recipient who complained — that only shows up in the embedded
+        // original message further down.
+        let arf = r#"From: fbl@isp.com
+To: abuse-desk@mail.example.com
+Subject: FBL Report
+
+Feedback-Type: abuse
+User-Agent: ISP FBL/1.0
+
+--boundary
+Content-Type: message/rfc822
+
+From: sender@mail.example.com
+To: victim@isp.com
+Subject: Original message
+"#;
+        let result = fbl.process(arf).unwrap();
+        assert_eq!(result.original_rcpt, Some("victim@isp.com".to_string()));
     }
 
     // ── Config ───────────────────────────────────────────────────────────────
